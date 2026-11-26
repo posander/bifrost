@@ -253,6 +253,8 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
+	// Removing a route prunes its ID from stored grants. Keys in memory keep it, as they keep a
+	// deleted provider, and it matches nothing: a removed route's ID is never served again.
 	updated, err := h.relayManager.UpdateRelay(workCtx, name, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
@@ -282,8 +284,7 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
-// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a delete took
-// away, as the Agent Gateway handler does after an agent grant change. A failed reload is
+// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a delete took away, as the Agent Gateway handler does after an agent grant change. A failed reload is
 // logged; the key is refreshed on its next reload.
 func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []string) {
 	if h.vkReloader == nil {
@@ -294,7 +295,7 @@ func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []stri
 			continue
 		}
 		if _, err := h.vkReloader.ReloadVirtualKey(ctx, id); err != nil {
-			logger.Error("failed to reload virtual key %s after relay delete: %v", id, err)
+			logger.Error("failed to reload virtual key %s after relay change: %v", id, err)
 		}
 	}
 }

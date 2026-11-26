@@ -108,7 +108,7 @@ func TestDeleteVirtualKeyRemovesRelayGrants(t *testing.T) {
 	ctx := context.Background()
 	store := setupRDBTestStore(t)
 	require.NoError(t, store.CreateRelay(ctx, testRelay("tavily"), ""))
-	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("v-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("v-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	ids, err := store.GetRelayGrantedVirtualKeyIDs(ctx, "tavily")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"vk-granted"}, ids)
@@ -225,4 +225,116 @@ func routePaths(routes []schemas.RelayRouteConfig) []string {
 		out[i] = route.Path
 	}
 	return out
+}
+
+// TestRelayGrantRoutes checks route-level virtual-key grants at the store: ["*"] is every route, an
+// empty list allows none, a list must name routes of its relay, and a relay edit that removes routes
+// prunes them from grants, deleting a grant left naming none.
+func TestRelayGrantRoutes(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	cfg := testRelay("tavily")
+	cfg.Routes = append(cfg.Routes, schemas.RelayRouteConfig{Method: "POST", Path: "/extract"}, schemas.RelayRouteConfig{Method: "GET", Path: "/usage"})
+	require.NoError(t, store.CreateRelay(ctx, cfg, ""))
+	search, extract, usage := cfg.Routes[0].ID, cfg.Routes[1].ID, cfg.Routes[2].ID
+	for _, id := range []string{"vk-all", "vk-two", "vk-one", "vk-none"} {
+		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("v-" + id), IsActive: schemas.Ptr(true)}))
+	}
+	grant := func(vk string, routes schemas.WhiteList) error {
+		return store.ReplaceVirtualKeyRelayGrants(ctx, vk, []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: routes}})
+	}
+	require.NoError(t, grant("vk-all", schemas.WhiteList{"*"}))
+	require.NoError(t, grant("vk-two", schemas.WhiteList{search, extract}))
+	require.NoError(t, grant("vk-one", schemas.WhiteList{usage}))
+	require.NoError(t, grant("vk-none", schemas.WhiteList{}), "an empty list is a grant that allows no route")
+
+	assert.ErrorIs(t, grant("vk-one", schemas.WhiteList{"99999999-9999-4999-8999-999999999999"}), ErrInvalidRelayGrant, "a route the relay does not have")
+	assert.ErrorIs(t, grant("vk-one", schemas.WhiteList{"*", search}), ErrInvalidRelayGrant, "the wildcard stands alone")
+	assert.ErrorIs(t, grant("vk-one", schemas.WhiteList{"/search"}), ErrInvalidRelayGrant, "routes are named by ID")
+
+	routesOf := func(vk string) schemas.WhiteList {
+		var rows []tables.TableVirtualKeyRelayGrant
+		require.NoError(t, store.DB().Where("virtual_key_id = ?", vk).Find(&rows).Error)
+		if len(rows) == 0 {
+			return nil
+		}
+		return rows[0].Routes
+	}
+	assert.Equal(t, schemas.WhiteList{"*"}, routesOf("vk-all"), "an all-routes grant is stored as such")
+	assert.Equal(t, schemas.WhiteList{usage}, routesOf("vk-one"), "a refused replacement leaves the grant as it was")
+	assert.Equal(t, schemas.WhiteList{}, routesOf("vk-none"), "an empty list is stored as empty")
+
+	// Drop /extract and /usage.
+	edit := testRelay("tavily")
+	edit.Routes = []schemas.RelayRouteConfig{{ID: search, Method: "POST", Path: "/search"}}
+	require.NoError(t, store.UpdateRelay(ctx, edit, ""))
+	assert.Equal(t, schemas.WhiteList{"*"}, routesOf("vk-all"), "an all-routes grant is untouched")
+	assert.Equal(t, schemas.WhiteList{search}, routesOf("vk-two"), "a removed route leaves the grant")
+	assert.Nil(t, routesOf("vk-one"), "a grant left naming no route is deleted")
+}
+
+// TestMigrationAddRelayGrantRoutesColumn checks grants made before routes existed become
+// all-routes grants, so no key loses access.
+func TestMigrationAddRelayGrantRoutesColumn(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE governance_virtual_key_relay_grants (virtual_key_id varchar(255), relay_name varchar(64), created_at datetime, PRIMARY KEY (virtual_key_id, relay_name))").Error)
+	require.NoError(t, db.Exec("INSERT INTO governance_virtual_key_relay_grants (virtual_key_id, relay_name, created_at) VALUES ('vk-1', 'tavily', ?)", time.Now()).Error)
+
+	require.NoError(t, migrationAddRelayGrantRoutesColumn(ctx, db, testMigrationLogger))
+
+	var routes string
+	require.NoError(t, db.Table("governance_virtual_key_relay_grants").Where("virtual_key_id = ?", "vk-1").Pluck("routes", &routes).Error)
+	assert.JSONEq(t, `["*"]`, routes)
+}
+
+// TestRelayAccessHashEntries checks access to whole relays hashes as relay names alone, the form
+// relay_grants had before routes, and that any narrower access hashes each relay with its routes.
+func TestRelayAccessHashEntries(t *testing.T) {
+	const b, a = "bbbbbbbb-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000001"
+	entries, whole := RelayAccessHashEntries([]tables.TableVirtualKeyRelayGrant{
+		{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}, {RelayName: "exa", Routes: schemas.WhiteList{"*"}},
+	})
+	assert.True(t, whole)
+	assert.Equal(t, []string{"exa", "tavily"}, entries)
+	entries, whole = RelayAccessHashEntries([]tables.TableVirtualKeyRelayGrant{
+		{RelayName: "tavily"}, {RelayName: "exa", Routes: schemas.WhiteList{"*"}}, {RelayName: "textract", Routes: schemas.WhiteList{b, a}},
+	})
+	assert.False(t, whole)
+	assert.Equal(t, []string{"exa=*", "tavily=", "textract=" + a + "|" + b}, entries)
+}
+
+// TestVirtualKeyRelayGrantsStayReadable checks the deprecated relay_grants still reads and writes as
+// it did before routes: in a response it lists the relays a key reaches on every route, and as
+// input each relay it names is granted on every route unless relay_configs is sent.
+func TestVirtualKeyRelayGrantsStayReadable(t *testing.T) {
+	const search = "11111111-1111-4111-8111-111111111111"
+	vk := tables.TableVirtualKey{ID: "vk-1", Name: "prod", Value: *schemas.NewSecretVar("sk-bf-1"), RelayConfigs: []tables.TableVirtualKeyRelayGrant{
+		{VirtualKeyID: "vk-1", RelayName: "tavily", Routes: schemas.WhiteList{"*"}},
+		{VirtualKeyID: "vk-1", RelayName: "exa", Routes: schemas.WhiteList{search}},
+	}}
+	raw, err := json.Marshal(vk)
+	require.NoError(t, err)
+	var body struct {
+		RelayConfigs []map[string]any `json:"relay_configs"`
+		RelayGrants  []map[string]any `json:"relay_grants"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &body))
+	require.Len(t, body.RelayConfigs, 2)
+	require.Len(t, body.RelayGrants, 1, "a relay reached on only some routes is not listed")
+	assert.Equal(t, "tavily", body.RelayGrants[0]["relay_name"])
+
+
+	legacy := tables.TableVirtualKey{RelayGrants: []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}}}
+	legacy.PromoteDeprecatedRelayGrants()
+	assert.Equal(t, []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}, legacy.RelayConfigs)
+	assert.Nil(t, legacy.RelayGrants)
+
+	both := tables.TableVirtualKey{
+		RelayConfigs: []tables.TableVirtualKeyRelayGrant{{RelayName: "exa", Routes: schemas.WhiteList{search}}},
+		RelayGrants:  []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}},
+	}
+	both.PromoteDeprecatedRelayGrants()
+	assert.Equal(t, []tables.TableVirtualKeyRelayGrant{{RelayName: "exa", Routes: schemas.WhiteList{search}}}, both.RelayConfigs, "relay_configs wins")
 }

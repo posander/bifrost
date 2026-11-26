@@ -43,6 +43,9 @@ type compiledRoute struct {
 	usage       resolvedUsage
 	// bodyOverrides are the forced body fields, the endpoint's merged under the route's.
 	bodyOverrides []bodyOverride
+	// foldGlob is glob lower-cased, set only for a path with upper case. Access compares it with the
+	// lower-cased request path, so /v1/ADMIN names a /v1/Admin route a case-insensitive upstream serves.
+	foldGlob *routeGlob
 	// job, jobParams and jobInterval are set for a route that starts an upstream job: the
 	// block itself, its settlement snapshot (built once here, attached to every start response)
 	// and the seconds until the first poll.
@@ -257,6 +260,74 @@ func tidyPath(requestPath string) string {
 	return b.String()
 }
 
+// pathVariants are the forms of a request path an upstream may serve as the same resource: tidied
+// slashes, ;params dropped from each segment, and lower case.
+func pathVariants(requestPath string) []string {
+	stripped := stripSegmentParams(requestPath)
+	out := []string{tidyPath(requestPath), stripped, tidyPath(stripped)}
+	for _, v := range slices.Clone(out) {
+		out = append(out, strings.ToLower(v))
+	}
+	out = append(out, strings.ToLower(requestPath))
+	return out
+}
+
+// stripSegmentParams drops the ;params from every segment of a path (/a;x/b becomes /a/b).
+func stripSegmentParams(requestPath string) string {
+	if !strings.Contains(requestPath, ";") {
+		return requestPath
+	}
+	segments := strings.Split(requestPath, "/")
+	for i, segment := range segments {
+		if at := strings.IndexByte(segment, ';'); at >= 0 {
+			segments[i] = segment[:at]
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+// shadowRouteIDs returns the routes, other than matched, that a variant of the path matches. They
+// change nothing about routing; access checks them so a grant on a broad route cannot reach a
+// narrower route through /admin/, /admin;x or /Admin.
+func (e *endpoint) shadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute) []string {
+	if len(e.routes) == 0 {
+		return nil
+	}
+	var out []string
+	for _, variant := range pathVariants(requestPath) {
+		if variant == requestPath {
+			continue
+		}
+		alt := e.matchRoute(method, variant, headers)
+		if alt == nil || alt.id == "" || alt == matched || slices.Contains(out, alt.id) {
+			continue
+		}
+		out = append(out, alt.id)
+	}
+	if len(e.foldOrder) > 0 {
+		out = e.foldShadowRouteIDs(method, requestPath, headers, matched, out)
+	}
+	return out
+}
+
+// foldShadowRouteIDs adds the routes written with upper case that the request matches when both
+// are compared without case. The lower-cased variants above miss them, since a route path such as
+// /v1/Admin keeps its case.
+func (e *endpoint) foldShadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute, out []string) []string {
+	upper := strings.ToUpper(method)
+	segments := strings.Split(strings.TrimPrefix(strings.ToLower(tidyPath(stripSegmentParams(requestPath))), "/"), "/")
+	for _, i := range e.foldOrder {
+		route := &e.routes[i]
+		if route == matched || route.id == "" || route.method != upper || slices.Contains(out, route.id) {
+			continue
+		}
+		if route.foldGlob.matchSegments(segments) && (len(route.headers) == 0 || route.matchHeaders(headers, e.operatorHeaders)) {
+			out = append(out, route.id)
+		}
+	}
+	return out
+}
+
 // hasDotSegment reports a "." or ".." segment in a request path, with or without ;params.
 func hasDotSegment(requestPath string) bool {
 	for segment := range strings.SplitSeq(strings.TrimPrefix(requestPath, "/"), "/") {
@@ -357,6 +428,10 @@ func compileRoutesWithCostPolicy(cfg *schemas.RelayConfig, ignoreUpstreamCost bo
 			usage:       resolveUsage(cfg.Usage, route.Usage),
 
 			bodyOverrides: compileBodyOverrides(route.EffectiveBodyOverrides(cfg.BodyOverrides)),
+		}
+		if hasUpper(route.Path) {
+			fold := compileGlob(strings.ToLower(route.Path))
+			compiled.foldGlob = &fold
 		}
 		if route.Job != nil {
 			// Validate ran on the config, so the snapshot marshals; a failure here would be a
