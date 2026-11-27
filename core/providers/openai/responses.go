@@ -304,7 +304,7 @@ func responsesUsesPromptCacheBreakpoints(caps schemas.ModelCaps, provider schema
 		return caps.SupportsPromptCacheBreakpoints(
 			schemas.IsAnthropicModel(model) || schemas.ModelSupportsPromptCacheBreakpoint(model),
 		)
-	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock:
+	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock, schemas.Vertex:
 		return caps.SupportsPromptCacheBreakpoint(schemas.ModelSupportsPromptCacheBreakpoint(model))
 	default:
 		return false
@@ -358,7 +358,7 @@ func isMarkableResponsesToolOutputBlock(b schemas.ResponsesMessageContentBlock) 
 // wants explicit-only caching sends prompt_cache_options itself, and it passes through.
 func responsesIsOpenAIFamilyBreakpointTarget(caps schemas.ModelCaps, provider schemas.ModelProvider, model string) bool {
 	switch provider {
-	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock:
+	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock, schemas.Vertex:
 		return caps.SupportsPromptCacheBreakpoint(schemas.ModelSupportsPromptCacheBreakpoint(model))
 	default:
 		return false
@@ -1174,7 +1174,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// would let an unsupported value through to the upstream 400.
 			contextProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 			if c := req.ResponsesParameters.Reasoning.Context; c != nil &&
-				(contextProvider == schemas.OpenAI || contextProvider == schemas.Azure) &&
+				(contextProvider == schemas.OpenAI || contextProvider == schemas.Azure || contextProvider == schemas.Vertex) &&
 				!slices.Contains(caps.SupportedReasoningContexts(defaultReasoningContexts(capModel)), *c) {
 				req.ResponsesParameters.Reasoning.Context = nil
 			}
@@ -1228,7 +1228,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		}
 		// Only OpenAI hosts gate these; third-party gpt-oss hosts accept them.
 		base := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
-		if base == schemas.OpenAI || base == schemas.Azure || ((base == schemas.BedrockMantle || base == schemas.Bedrock) && !isGPTOSS(capModel)) {
+		if base == schemas.OpenAI || base == schemas.Azure || ((base == schemas.BedrockMantle || base == schemas.Bedrock || base == schemas.Vertex) && !isGPTOSS(capModel)) {
 			if samplingParamUnsupported(caps, schemas.FieldTemperature, capModel, effort) {
 				req.ResponsesParameters.Temperature = nil
 			}
@@ -1299,7 +1299,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 
 	// Filter out tools that the OpenAI-compatible target doesn't support.
 	toolCaps := schemas.ResolveModelCaps(toolProvider, capModel)
-	req.filterUnsupportedTools(supportsWebSearchContentTypes(toolCaps, toolProvider), toolProvider)
+	for _, toolType := range req.filterUnsupportedTools(supportsWebSearchContentTypes(toolCaps, toolProvider), toolProvider) {
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, toolType)
+	}
 	req.provisionToolSearch(toolCaps.SupportsToolSearch(defaultSupportsToolSearch(toolProvider, capModel)))
 
 	if bifrostReq.Params != nil {
@@ -1537,6 +1539,19 @@ func assistantOutputTextAsInputText(message schemas.ResponsesMessage) schemas.Re
 
 // isOpenAISupportedToolType reports whether a tool type is forwarded to OpenAI-compatible providers.
 func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.ModelProvider) bool {
+	// Vertex's openai publisher runs no hosted tools ("Hosted tools are not supported on
+	// Google Cloud"), so only tools the client executes go there.
+	if provider == schemas.Vertex {
+		switch t {
+		case schemas.ResponsesToolTypeFunction,
+			schemas.ResponsesToolTypeCustom,
+			schemas.ResponsesToolTypeShell,
+			schemas.ResponsesToolTypeNamespace,
+			schemas.ResponsesToolTypeToolSearch:
+			return true
+		}
+		return false
+	}
 	switch t {
 	case schemas.ResponsesToolTypeFunction,
 		schemas.ResponsesToolTypeFileSearch,
@@ -1564,9 +1579,10 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 	return false
 }
 
-func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypesSupported bool, baseProvider schemas.ModelProvider) {
+// filterUnsupportedTools keeps the tools baseProvider accepts and returns the types it dropped.
+func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypesSupported bool, baseProvider schemas.ModelProvider) (dropped []string) {
 	if len(resp.Tools) == 0 {
-		return
+		return nil
 	}
 
 	// Filter tools to only include supported types
@@ -1580,7 +1596,9 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 		// covered without per-tool additions.
 		isOpenRouterServerTool := resp.Provider == schemas.OpenRouter &&
 			strings.HasPrefix(string(tool.Type), schemas.ResponsesToolTypeOpenRouterPrefix)
-		if isOpenAISupportedToolType(tool.Type, baseProvider) || isOpenRouterServerTool {
+		// A hosted tool_search still here had no deferred tools for the gateway search to take over.
+		hostedSearchOnVertex := baseProvider == schemas.Vertex && tool.Type == schemas.ResponsesToolTypeToolSearch && !tool.IsClientToolSearch()
+		if (isOpenAISupportedToolType(tool.Type, baseProvider) || isOpenRouterServerTool) && !hostedSearchOnVertex {
 			// check for computer use preview
 			if tool.Type == schemas.ResponsesToolTypeComputerUsePreview && tool.ResponsesToolComputerUsePreview != nil && tool.ResponsesToolComputerUsePreview.EnableZoom != nil {
 				newTool := *tool
@@ -1634,6 +1652,8 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 			} else {
 				filteredTools = append(filteredTools, *tool)
 			}
+		} else {
+			dropped = append(dropped, string(tool.Type))
 		}
 	}
 	resp.Tools = filteredTools
@@ -1642,7 +1662,59 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 	// the upstream ("tool_choice must be specified with tools").
 	if len(resp.Tools) == 0 {
 		resp.ToolChoice = nil
+	} else if len(dropped) > 0 {
+		resp.ToolChoice = toolChoiceWithoutDroppedTools(resp.ToolChoice, resp.Tools)
 	}
+	return dropped
+}
+
+// toolChoiceWithoutDroppedTools returns choice with references to tools no longer in tools
+// removed: a choice pinning a missing hosted tool becomes nil, and an allowed_tools set keeps
+// only the entries still present (nil when none are). The upstream rejects a choice that names
+// a missing tool. Function and custom choices are kept, since they name client tools. choice is
+// never written; a pruned allowed_tools set is a copy.
+func toolChoiceWithoutDroppedTools(choice *schemas.ResponsesToolChoice, tools []schemas.ResponsesTool) *schemas.ResponsesToolChoice {
+	if choice == nil || choice.ResponsesToolChoiceStruct == nil {
+		return choice
+	}
+	present := func(toolType string) bool {
+		switch toolType {
+		case string(schemas.ResponsesToolChoiceTypeFunction), string(schemas.ResponsesToolChoiceTypeCustom):
+			return true
+		}
+		for i := range tools {
+			// web_search_preview pins either spelling of the hosted web search.
+			if string(tools[i].Type) == toolType || (strings.HasPrefix(toolType, "web_search") && strings.HasPrefix(string(tools[i].Type), "web_search")) {
+				return true
+			}
+		}
+		return false
+	}
+	st := choice.ResponsesToolChoiceStruct
+	switch st.Type {
+	case schemas.ResponsesToolChoiceTypeNone, schemas.ResponsesToolChoiceTypeAuto, schemas.ResponsesToolChoiceTypeAny, schemas.ResponsesToolChoiceTypeRequired:
+		return choice
+	case schemas.ResponsesToolChoiceTypeAllowedTools:
+		kept := make([]schemas.ResponsesToolChoiceAllowedToolDef, 0, len(st.Tools))
+		for _, def := range st.Tools {
+			if present(def.Type) {
+				kept = append(kept, def)
+			}
+		}
+		if len(kept) == len(st.Tools) {
+			return choice
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		pruned := *st
+		pruned.Tools = kept
+		return &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &pruned}
+	}
+	if present(string(st.Type)) {
+		return choice
+	}
+	return nil
 }
 
 // OpenAICompactionRequest is the wire format for POST /v1/responses/compact.
