@@ -4,7 +4,7 @@ import {
 	useLazyGetLogsModelHistogramQuery,
 	useLazyGetModelRankingsQuery,
 } from "@/lib/store";
-import type { LogFilters, ModelRankingsResponse } from "@/lib/types/logs";
+import type { LogFilters, ModelGroupBy, ModelRankingsResponse } from "@/lib/types/logs";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useState } from "react";
 import type { DashboardData } from "../../utils/exportUtils";
 import { DASHBOARD_RANKINGS_LIMIT } from "../../utils/rankings";
@@ -22,16 +22,18 @@ interface ModelRankingsTabViewProps {
 	endTime: number;
 	/** While a PDF export is rendering, show the uncapped export snapshot instead of the capped view. */
 	pdfMode?: boolean;
+	groupBy: ModelGroupBy;
+	onGroupByChange: (groupBy: ModelGroupBy) => void;
 }
 
 export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, ModelRankingsTabViewProps>(function ModelRankingsTabView(
-	{ filters, active, startTime, endTime, pdfMode },
+	{ filters, active, startTime, endTime, pdfMode, groupBy, onGroupByChange },
 	ref,
 ) {
-	const fetchArg = useMemo(() => ({ filters }), [filters]);
-	const rankingsArg = useMemo(() => ({ filters, limit: DASHBOARD_RANKINGS_LIMIT }), [filters]);
+	const fetchArg = useMemo(() => ({ filters, groupBy }), [filters, groupBy]);
+	const rankingsArg = useMemo(() => ({ filters, limit: DASHBOARD_RANKINGS_LIMIT, groupBy }), [filters, groupBy]);
 	// Exports are never truncated: they ask for every ranked model.
-	const rankingsExportArg = useMemo(() => ({ filters, all: true }), [filters]);
+	const rankingsExportArg = useMemo(() => ({ filters, all: true, groupBy }), [filters, groupBy]);
 	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
 
 	const { data: rankingsData, isLoading: loadingRankings } = useGetModelRankingsQuery(rankingsArg, skipOpts);
@@ -75,6 +77,8 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 			loadingModels={loadingModels}
 			startTime={startTime}
 			endTime={endTime}
+			groupBy={groupBy}
+			onGroupByChange={onGroupByChange}
 		/>
 	);
 });
